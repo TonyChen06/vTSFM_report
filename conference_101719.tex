@@ -7,13 +7,30 @@
 \usepackage{microtype}
 \PassOptionsToPackage{hyphens}{url}
 \usepackage[hidelinks]{hyperref}
+% Starts a new row of author blocks (standard IEEEtran template macro).
+\makeatletter
+\newcommand{\linebreakand}{%
+  \end{@IEEEauthorhalign}\hfill\mbox{}\par
+  \mbox{}\hfill\begin{@IEEEauthorhalign}}
+\makeatother
 
 \title{vTSFM: Profiling and Optimizing Time-Series Foundation Model Serving on vLLM}
 
-\author{\IEEEauthorblockN{To Be Decided}
-\IEEEauthorblockA{COMS 6998: High Performance Machine Learning, Fall 2026\\
-Columbia University, New York, NY, USA\\
-\{tc3416, jc6980, tjl2152, vl2631\}@columbia.edu}}
+\author{\IEEEauthorblockN{Tony Chen}
+\IEEEauthorblockA{tc3416@columbia.edu}
+\and
+\IEEEauthorblockN{Jiahao Chen Zhou}
+\IEEEauthorblockA{jc6980@columbia.edu}
+\and
+\IEEEauthorblockN{Taylor Le Lievre}
+\IEEEauthorblockA{tjl2152@columbia.edu}
+\and
+\IEEEauthorblockN{Vincent Li}
+\IEEEauthorblockA{vl2631@columbia.edu}
+\linebreakand
+\IEEEauthorblockA{Team 15, COMS 6998: High Performance Machine Learning, Fall 2026, Columbia University, New York, NY, USA\\
+Code: \url{https://github.com/vinli0921/vTSFM}\\
+Dashboard: \url{https://forge.coreweave.com/wandb/jc6980-columbia-university/vtsfm-a100-final}}}
 
 \begin{document}
 \maketitle
@@ -395,5 +412,13 @@ vTSFM Team, ``A100 forecast precision qualification (BF16 and TF32),'' Experimen
 vTSFM Team, ``A100 cross-engine serving benchmark (vTSFM, FastAPI, Ray Serve, and Triton),'' Nov.\ 2026. [Online]. Available: \url{https://github.com/vinli0921/vTSFM/pull/109}
 
 \end{thebibliography}
+
+\appendix[AI Use Disclosure]
+% TODO(team): replace with the same block as the README's "AI Use Disclosure"
+% section. Each member states their own use; do not leave placeholders.
+\textbf{Tools used:} TODO.\\
+\textbf{How they were used:} TODO (e.g., debugging, clarification, polishing prose we drafted).\\
+\textbf{What was not AI-generated:} TODO.\\
+\textbf{Per-member statement:} TODO.
 
 \end{document}
