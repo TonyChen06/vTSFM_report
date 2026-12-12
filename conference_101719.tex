@@ -7,7 +7,7 @@
 \usepackage{microtype}
 \PassOptionsToPackage{hyphens}{url}
 \usepackage[hidelinks]{hyperref}
-% Starts a new row of author blocks (standard IEEEtran template macro).
+% Standard IEEEtran macro to start a new row of author blocks.
 \makeatletter
 \newcommand{\linebreakand}{%
   \end{@IEEEauthorhalign}\hfill\mbox{}\par
@@ -36,7 +36,7 @@ Dashboard: \url{https://forge.coreweave.com/wandb/jc6980-columbia-university/vts
 \maketitle
 
 \begin{abstract}
-Pretrained time-series foundation models (TSFMs) enable zero-shot industrial forecasting, yet are still served largely one request at a time behind ad-hoc Python wrappers because LLM engines assume text tokenizers and token-by-token decoding. We built \textbf{vTSFM}, a vLLM~0.33 V1 serving plugin, and conducted a profiling-driven A100-40GB performance study across TimesFM~2.5 (200M), Toto~2 (313M), and Moirai~2.0 small on IBM AssetOpsBench telemetry. Nsight Systems traces show batch-1 inference is overwhelmingly host-bound: the GPU is busy for only 16--27\% of request time while Python dispatches 1,234--10,958 tiny kernels per forecast. Guided by this profile, we evaluate four optimizations under strict pointwise parity ($10^{-4}$ tolerance) against independent native checkpoints: (1)~four-slot cross-request fusion lifts 80\,req/s throughput by 3.59$\times$ (TimesFM), 3.35$\times$ (Toto), and 2.64$\times$ (Moirai) across 28,800 verified forecasts (widening TimesFM to 16 slots reaches 75.75\,req/s at 247\,ms p99), while mixed shapes narrow gains to 5--17\%; (2)~fixed-shape CUDA Graphs cut TimesFM HTTP latency by 4.69--5.44$\times$ and boost Toto HTTP throughput by 3.56--4.98$\times$ bit-exactly; (3)~bypassing Toto's inference autograd wrappers yields +68--71\%, whereas guarded \texttt{torch.compile} regresses by 21--24\% and whole compilation gains +41\% warm but adds 71 condenser-flow parity misses; and (4)~Moirai's fused univariate SDPA cuts $H96$ latency by 30\% and memory by 57\% yet drifts after block~10 at $H1024$, while forecast-block scheduling lifts Toto by 43.5--44.7\% with two-phase graphs and saves 214\,MiB on Moirai. Downstream, batched conformal calibration speeds up AssetOpsBench Toto anomaly detection by 4.69$\times$ with bit-identical anomalies.
+Pretrained time-series foundation models (TSFMs) enable zero-shot industrial forecasting without per-sensor retraining, yet are still served one request at a time behind ad-hoc Python wrappers because LLM engines assume text tokenizers and causal token decoding. We built \textbf{vTSFM}, a vLLM~0.33 V1 serving plugin unifying TimesFM~2.5 (200M), Toto~2 (313M), and Moirai~2.0 small behind one numerical API, and conducted a profiling-driven study on an NVIDIA A100-40GB using IBM AssetOpsBench telemetry. Nsight Systems traces show batch-1 serving is overwhelmingly host-bound: the GPU is busy only 16--27\% of request time while Python dispatches 1,234--10,958 tiny kernels per forecast. Guided by this profile, we evaluate four phases of inference-only optimizations under strict pointwise parity ($10^{-4}$ tolerance) against independent native checkpoints. Zero-wait four-slot cross-request fusion lifts 80\,req/s throughput 2.64--3.59$\times$ over unfused slots---reaching 7.1$\times$ (TimesFM), 6.2$\times$ (Toto), and 3.1$\times$ (Moirai) over a native FastAPI baseline across 28,800 verified forecasts---while 16-slot TimesFM reaches 75.75\,req/s at 247\,ms p99. For single requests, fixed-shape CUDA Graphs cut TimesFM latency 4.69--5.44$\times$ and boost Toto HTTP throughput 3.56--4.98$\times$ bit-exactly, whereas guarded \texttt{torch.compile} slows Toto 21--24\% and whole compilation introduces 71 Chiller~6 parity misses. Model-specific fast paths deliver zero-warmup gains across all three models, and batched conformal calibration accelerates AssetOpsBench anomaly detection 4.69$\times$ with identical anomalies.
 \end{abstract}
 
 \begin{IEEEkeywords}
@@ -44,38 +44,33 @@ time-series foundation models, inference serving, vLLM, dynamic batching, CUDA G
 \end{IEEEkeywords}
 
 \section{Introduction}
-Industrial monitoring systems track hundreds of telemetry streams across chillers, compressors, and pumps to produce probabilistic forecasts for anomaly detection and maintenance~\cite{assetops}. Pretrained time-series foundation models (TSFMs) such as TimesFM~2.5~\cite{timesfm}, Toto~2~\cite{toto}, and Moirai~2.0~\cite{moirai} replace per-sensor retraining with a single zero-shot checkpoint. Yet TSFM serving lags far behind LLM serving: engines like vLLM~\cite{vllm} rely on text tokenizers and causal token streams, leaving TSFM tools such as AssetOpsBench behind single-request Python wrappers that pile up queues while starving the GPU.
+Industrial monitoring systems track hundreds of continuous sensor streams across chillers, compressors, and pumps to forecast future readings and detect anomalies~\cite{assetops}. Pretrained time-series foundation models (TSFMs) such as TimesFM~2.5~\cite{timesfm}, Toto~2~\cite{toto}, and Moirai~2.0~\cite{moirai} eliminate per-sensor training with a single zero-shot checkpoint. In practice, however, TSFM serving lags far behind LLM serving: because engines like vLLM~\cite{vllm} expect text tokenizers and token-by-token generation, TSFMs are typically served one request at a time behind separate Python wrappers. Under sensor bursts, queues grow to 3--16\,s while an expensive GPU sits largely idle.
 
-Our Nsight Systems traces reveal why: although TSFMs are compact (200M--313M parameters), their patch normalization, multi-block decode loops, and quantile heads launch 1,234--10,958 tiny 2--4\,$\mu$s kernels per forecast in eager PyTorch, leaving an A100 idle 73--84\% of the time at batch~1. Simply admitting concurrent HTTP slots fails if every slot triggers its own separate model call.
+Our Nsight Systems traces explain why: although TSFMs are compact (200M--313M parameters), their patch normalization, multi-block decoding, and quantile heads launch 1,234--10,958 tiny 2--4\,$\mu$s kernels per forecast in eager PyTorch, leaving an A100 idle 73--84\% of the time at batch~1. Simply admitting concurrent requests fails if each request still runs its own separate model call.
 
-We built \textbf{vTSFM}~\cite{vtsfm}, a vLLM~0.33 V1 plugin exposing a uniform numerical endpoint (\texttt{POST /pooling}) while delegating model-specific math to per-family adapters. Holding checkpoints and independent native verification fixed, we answer four research questions:
-\begin{enumerate}
-  \item \textbf{RQ1 (Bottleneck):} Where does HTTP TSFM wall time go---GPU compute, vLLM overhead, or PyTorch host dispatch?
-  \item \textbf{RQ2 (Fusion):} At fixed concurrency, how much throughput and tail-latency headroom does cross-request fusion deliver on homogeneous vs.\ mixed arrivals?
-  \item \textbf{RQ3 (Single-Request Dispatch \& Parity):} How much latency do CUDA Graphs, inference fast paths, \texttt{torch.compile}, and fused attention remove, and where do accuracy tolerances break?
-  \item \textbf{RQ4 (Scheduling \& Context):} When does forecast-block scheduling beat whole-forecast serving, how does vTSFM compare to FastAPI, Ray Serve, and Triton, and what is the downstream impact on anomaly calibration?
-\end{enumerate}
+We ask: \emph{Can vLLM serve TSFMs with varied architectures and numerical inputs at high A100 throughput without non-negligibly changing model math?} To answer this, we built \textbf{vTSFM}~\cite{vtsfm}, a vLLM~0.33 V1 plugin hosting TimesFM~2.5, Toto~2, and Moirai~2.0 behind one numerical endpoint (\texttt{POST /pooling}). Following a \emph{baseline $\to$ profile $\to$ optimize $\to$ re-measure $\to$ validate $\to$ explain} loop, we evaluate four inference-only phases: (1)~integration and profiling baseline; (2)~batching and scheduling; (3)~single-request CUDA Graphs, \texttt{torch.compile}, and reduced precision; and (4)~model-specific waste removal---verifying every forecast against an independent native FP32 checkpoint and reporting both wins and regressions openly.
 
 \section{Literature Review}
 \subsection{Time-Series Foundation Models}
-Zero-shot TSFMs adapt Transformers to continuous numerical patches with distinct runtime structures: \textbf{TimesFM~2.5 (200M)}~\cite{timesfm} uses 32-point input patches, 128-step output blocks, quantile-crossing correction, and flip invariance (decoding both $x$ and $-x$); \textbf{Toto~2 (313M)}~\cite{toto} uses 32-point patches, 768-step decode blocks, and unit-scaled linear layers wrapped in custom PyTorch autograd functions even at inference; \textbf{Moirai~2.0 small}~\cite{moirai} emits 64-step autoregressive multi-quantile blocks with a multivariate variate-bias term in attention. Earlier work prototyped a vLLM~0.16 plugin for Chronos-2~\cite{chronos2}, which served as our initial reference before generalizing to vLLM~0.33 V1 across these three families.
+Zero-shot TSFMs adapt Transformers to continuous numerical patches with distinct runtime bottlenecks. \textbf{TimesFM~2.5 (200M)}~\cite{timesfm} uses 32-point input patches, 128-step output blocks, quantile-crossing correction, and flip invariance---decoding both $x$ and $-x$ and returning $(f(x)-f(-x))/2$. \textbf{Toto~2 (313M)}~\cite{toto} uses 32-point patches, 768-step decode blocks, and unit-scaled linear layers whose upstream code wraps inference operations in custom PyTorch \texttt{autograd.Function} calls. \textbf{Moirai~2.0 small}~\cite{moirai} emits 64-step autoregressive multi-quantile blocks and materializes a dense $L\times L$ attention score matrix to add a multi-sensor bias term even on single-sensor inputs. Earlier community work prototyped a vLLM~0.16 plugin for Chronos-2~\cite{chronos2}, which served as our starting reference before we generalized the adapter boundary to vLLM~0.33 V1 across these three families.
 
-\subsection{LLM Serving Engines vs.\ TSFM Workloads}
-LLM engines such as vLLM~\cite{vllm} optimize memory-bandwidth-bound token decoding for multi-billion-parameter models. TSFMs invert two key assumptions: (1)~smaller FP32 footprints make CPU Python dispatch and kernel launch latency---not memory bandwidth---the primary small-batch bottleneck; (2)~requests carry ragged continuous histories and fixed short horizons (1--2 decode blocks for $H{=}96$), so serving centers on grouping compatible shapes without perturbing per-series normalization, masks, or quantiles.
+\subsection{How TSFM Serving Differs from LLM Serving}
+LLM engines such as vLLM~\cite{vllm} and SGLang optimize memory-bandwidth-bound token decoding for 7B--70B models. TSFMs invert three assumptions: (1)~small FP32 footprints (1--3\,GiB) make \textbf{CPU Python dispatch and kernel launches}---not GPU memory bandwidth---the primary small-batch bottleneck; (2)~inputs are variable-length continuous histories with missing-value masks and probabilistic nine-quantile outputs rather than tokenized text; and (3)~typical industrial horizons ($H{=}96$) finish in 1--2 decode blocks, so performance hinges on safely grouping compatible shapes and cutting per-call host overhead without altering per-series scaling, masks, or quantiles.
 
 \section{Methodology}
-This study optimizes inference serving only; no model is trained or fine-tuned. Each pretrained checkpoint stays fixed while we vary scheduling and execution.
+\textbf{Optimization scope.} This study optimizes \emph{inference serving only}; no model is trained or fine-tuned. Every pretrained checkpoint and forecast definition stays fixed while we vary scheduling, kernel submission, and inference execution.
 
-\subsection{vTSFM Architecture, Models, and Workloads}
-vTSFM plugs into vLLM~0.33.0's V1 pooling interface (\texttt{POST /pooling}) without forking core vLLM (vLLM's V2 runner does not yet support the \texttt{plugin} task). Requests traverse four decoupled stages: (1)~\emph{Vectorized NumPy HTTP intake} validates finite histories and attaches series IDs to vLLM's multimodal payload without text tokenization; (2)~\emph{vLLM scheduler and admission control} enforces per-model row, work, and byte caps; (3)~\emph{Worker batch planner} coalesces compatible ready requests and slices outputs strictly by worker request ID; and (4)~\emph{Model-family adapters} own pinned checkpoints, normalization, decoding, and quantile assembly.
+\subsection{vTSFM Plugin Architecture}
+vTSFM plugs into vLLM~0.33.0's V1 pooling interface (\texttt{POST /pooling}) without forking core vLLM (vLLM's V2 runner does not yet support the \texttt{plugin} task). Each request traverses four decoupled stages: (1)~\emph{Vectorized NumPy intake} validates finite histories and attaches series IDs to vLLM's multimodal transport without tokenization (with optional base64 payload encoding); (2)~\emph{vLLM scheduler and admission control} enforces per-model row, work, and byte caps; (3)~\emph{Zero-wait worker batch planner} coalesces compatible ready requests into one GPU call with 0\,ms quiet-traffic delay and slices outputs strictly by worker request ID; and (4)~\emph{Model-family adapters} own pinned checkpoints, normalization, masking, decoding, and quantile assembly.
 
-Table~\ref{tab:models} lists the pinned models. All return nine decile quantiles ($0.1,\dots,0.9$) for strictly independent univariate series; throughout, $B$ denotes series/request, $C$ context length, and $H$ forecast horizon. Inputs come from IBM AssetOpsBench~\cite{assetops} MetroPT compressor and Chiller~6 telemetry (plus Hydraulic~PS1 in five-signal checks; missing MetroPT rows causally forward-filled before FP32 conversion). We test four patterns: unloaded sequential $B1/C2048/H96$, homogeneous open-loop Poisson bursts (20/40/80\,req/s at $B1/C2048/H96$), mixed-size Poisson bursts (1-, 2-, and 4-series requests at 10/30\,req/s), and long-horizon/context shapes ($B2/C512/H1024$ and $B8/C7168$).
+\subsection{Models, Data, Workloads, and Hardware}
+Table~\ref{tab:models} summarizes the three pinned checkpoints. All return nine decile quantiles ($0.1,\dots,0.9$) for strictly independent univariate series ($B$ series/request, $C$ context length, $H$ forecast horizon). Inputs come from IBM AssetOpsBench~\cite{assetops} MetroPT compressor and Chiller~6 telemetry (plus Hydraulic~PS1 in five-signal checks; missing MetroPT timestamps are causally forward-filled before FP32 conversion). We evaluate four workloads: unloaded single requests ($B1/C2048/H96$), open-loop steady bursts (20/40/80\,req/s at $B1/C2048/H96$ against a 500\,ms p99 SLO), mixed-size bursts (1-, 2-, and 4-series variable histories at 10/30\,req/s), and long-horizon/context shapes ($B2/C512/H1024$ bursts and $B8/B64$ at $C7168$).
 
-All primary runs used one dedicated NVIDIA A100-SXM4-40GB (driver 595.91.07, Linux, PyTorch~2.14.0+cu130, Transformers~5.20.2, vLLM~0.33.0 V1) in isolated per-adapter environments, defaulting to eager FP32 with TF32 disabled (\texttt{NVIDIA\_TF32\_OVERRIDE=0}).
+All final runs used one dedicated NVIDIA A100-SXM4-40GB GPU (GCP, driver 595.91.07, Linux, PyTorch~2.14.0+cu130, Transformers~5.20.2, vLLM~0.33.0 V1) in isolated per-adapter environments, defaulting to eager FP32 with TF32 off (\texttt{NVIDIA\_TF32\_OVERRIDE=0}). Earlier model-level profiling also used an RTX A6000 on Columbia's Insomnia cluster.
 
 \begin{table}[t]
   \centering
-  \caption{Pinned TSFM Checkpoints and Runtime Characteristics.}
+  \caption{Pinned TSFM Checkpoints and Key Runtime Features.}
   \label{tab:models}
   \footnotesize
   \setlength{\tabcolsep}{2.4pt}
@@ -92,7 +87,7 @@ All primary runs used one dedicated NVIDIA A100-SXM4-40GB (driver 595.91.07, Lin
 
 \begin{table}[t]
   \centering
-  \caption{Nsight Systems Breakdown at $B1/C2048/H96$ (A100, Untraced Wall Time Scaled by Traced Host Shares).}
+  \caption{Nsight Systems Per-Request Breakdown at $B1/C2048/H96$ (A100, Untraced Wall Time Scaled by Traced Host Shares).}
   \label{tab:nsight}
   \footnotesize
   \setlength{\tabcolsep}{3pt}
@@ -111,40 +106,37 @@ All primary runs used one dedicated NVIDIA A100-SXM4-40GB (driver 595.91.07, Lin
   \end{tabular}
 \end{table}
 
-\subsection{Nsight Profiling, Protocol, and Parity Gate}
-Before optimizing, we profiled native, in-process vTSFM (\emph{runtime}), and loopback \emph{HTTP} paths with NVIDIA Nsight Systems ($B1/C2048/H96$, 50 requests after 5 warmups)~\cite{profile}, scaling traced host shares against untraced runs because CUDA tracing adds 6--8\,$\mu$s/launch. Table~\ref{tab:nsight} reveals three decisive bottlenecks: (1)~batch-1 forecasts keep the A100 busy only \textbf{16--27\%} of in-process time (15--24\% HTTP) while dispatching 1,234--10,958 tiny kernels; (2)~vLLM HTTP adds only 9--14\,ms (scheduler $\sim$0.2\,ms/step); and (3)~a diagnostic $B64$ pass lifts GPU utilization to 78--92\%, confirming ample spare compute (after vectorizing $B64$ HTTP input validation, which initially cost 80--87\,ms/request).
+\subsection{Baseline Profiling and Bottleneck Diagnosis}
+Our baseline wraps each model's unmodified upstream Python API behind a single-worker FastAPI server. We profiled native, in-process vTSFM (\emph{runtime}), and loopback \emph{HTTP} paths with NVIDIA Nsight Systems ($B1/C2048/H96$, 50 requests after 5 warmups)~\cite{profile}, scaling traced host shares against paired untraced timings because CUDA tracing adds 6--8\,$\mu$s/launch.
 
-Our primary serving matrix compares four arms on identical A100 hardware and seeded arrivals: (1)~native HTTP wrapper, (2)~1-slot vTSFM, (3)~4-slot unfused vTSFM, and (4)~4-slot fused vTSFM~\cite{matrix}, across four counterbalanced 100-request rotations (28,800 timed calls; warmups and checks excluded). We report completed throughput, worst-rotation arrival-to-reply p99 against a 500\,ms SLO, and NVML residency (20\,ms polling) separately from PyTorch allocator peaks. Every returned forecast is verified against an independent native execution via
+Table~\ref{tab:nsight} exposes three decisive findings: (1)~\textbf{Single requests starve the A100}---GPU activity occupies only \textbf{16--27\%} of in-process time (15--24\% HTTP) while Python dispatches 1,234--10,958 tiny kernels; (2)~\textbf{vLLM HTTP overhead is modest} (9--14\,ms total, scheduler $\sim$0.2\,ms/step); and (3)~\textbf{Batching shifts work cleanly onto the GPU}---a diagnostic $B64$ pass lifts GPU busy time to \textbf{78--92\%} (after we eliminated an 80--87\,ms per-float Python validation bottleneck via NumPy vectorization).
+
+\subsection{Evaluation Metrics and Independent Verification}
+Our primary serving matrix compares four matched arms on the same A100 and seeded arrivals: (1)~native FastAPI wrapper, (2)~1-slot vTSFM, (3)~4-slot unfused vTSFM, and (4)~4-slot fused vTSFM~\cite{matrix}, across four counterbalanced 100-request rotations (28,800 timed responses; startup, warmups, and checks excluded). We report completed throughput, worst-rotation arrival-to-reply p99 against a 500\,ms SLO, and NVML GPU residency (20\,ms polling) separately from PyTorch allocator peaks. Every returned forecast is verified against an \emph{independent} native FP32 checkpoint run via
 \begin{equation}
   |\hat{y}_{\mathrm{served}} - \hat{y}_{\mathrm{native}}| \leq 10^{-4} + 10^{-4}\,|\hat{y}_{\mathrm{native}}|,
   \label{eq:parity}
 \end{equation}
-plus request ID, shape, and quantile-order checks. Five-signal accuracy checks~\cite{signals} score median MAE/MASE and nine-quantile SQL using history-only scales.
-
-\subsection{Optimizations}
-Guided by Table~\ref{tab:nsight}, we built four optimizations:
-\begin{itemize}
-  \item \textbf{(O1) Zero-wait cross-request fusion:} Coalesces already-ready compatible requests into one GPU call without adding wait delay, bounded by per-model admission limits.
-  \item \textbf{(O2) Fixed-shape CUDA Graph replay:} Captures the complete GPU forecast once into static buffers and replays in one host launch (mismatched/ragged shapes fall back to eager). Implemented for TimesFM (matched dense- and paged-KV~\cite{graphs}) and Toto (direct probe~\cite{compile} and vLLM HTTP worker after moving a host scale check on-device).
-  \item \textbf{(O3) Fast paths \& \texttt{torch.compile} scope:} Packs TimesFM's normal and sign-flipped passes into one batched decode; bypasses Toto's inference-only \texttt{autograd.Function} unit-scaling wrappers; and evaluates PyTorch Inductor~\cite{pytorch2} on Toto at \emph{guarded core} (inner modules only) vs.\ \emph{whole-forecast} scope.
-  \item \textbf{(O4) Attention specialization \& forecast-block scheduling:} Drops Moirai's constant single-series variate bias to unlock fused 4D SDPA; enables resumable block stepping on $H{=}1024$ (128-step blocks on TimesFM with fused KV appends and grouped prefills, 768-step two-phase graph-backed blocks on Toto, and isolated 64-step blocks on Moirai).
-\end{itemize}
+across all nine quantiles alongside request ID/shape checks, plus five-signal MAE/MASE/SQL checks using history-only scales~\cite{signals}.
 
 \begin{figure*}[!t]
   \centering
-  \includegraphics[width=0.78\textwidth]{figures/11-homogeneous-arrivals.pdf}
-  \caption{Homogeneous open-loop Poisson arrivals on the A100 (MetroPT, $B1/C2048/H96$, eager FP32, 20/40/80 offered req/s). Markers plot achieved throughput vs.\ worst per-rotation arrival-to-reply p99 across four 100-request rotations; dashed line marks the 500\,ms SLO. All 28,800 responses passed Eq.~\eqref{eq:parity}.}
+  \includegraphics[width=0.73\textwidth]{figures/11-homogeneous-arrivals.pdf}
+  \caption{Homogeneous open-loop Poisson arrivals on the A100 (MetroPT, $B1/C2048/H96$, eager FP32, 20/40/80 offered req/s). Markers plot achieved throughput vs.\ worst-rotation arrival-to-reply p99 across four 100-request rotations; dashed line marks the 500\,ms SLO. All 28,800 responses passed Eq.~\eqref{eq:parity}.}
   \label{fig:homogeneous}
 \end{figure*}
 
 \section{Experimental Results}
+We present results across our optimization phases, followed by cross-engine and downstream calibration benchmarks.
 
-\subsection{RQ1 \& RQ2: Baseline Overhead and Cross-Request Fusion}
-\textbf{Unloaded latency (Table~\ref{tab:fusion}).} With one $B1/C2048/H96$ request, 1-slot, 4-slot unfused, and 4-slot fused vTSFM are identical (zero fusion penalty): p95 is 97.9\,ms (TimesFM), 78.9\,ms (Toto), and 44.3\,ms (Moirai). Versus native HTTP, adapter fast paths (O3) already cut unloaded p95 by $1.80\times$ on TimesFM (175.1 to 97.9\,ms) and $1.62\times$ on Toto (127.3 to 78.9\,ms), while Moirai matches native within 2\,ms (42.5 vs.\ 44.3\,ms).
+\subsection{Phase 2: Batching and Scheduling}
+\textbf{Baseline vs.\ cross-request fusion (Fig.~\ref{fig:homogeneous}, Table~\ref{tab:fusion}).} Under the native HTTP baseline, throughput stays flat from 1 to 80\,req/s (5.85, 8.12, and 24.43\,req/s) while queues grow to 3.0--16.1\,s p99. Opening four concurrent vTSFM slots \emph{without} fusion barely helps (11.62, 14.89, and 28.86\,req/s at 80\,req/s) because each slot pays the host launch tax separately.
 
-\textbf{Homogeneous bursts and wider slots (Fig.~\ref{fig:homogeneous}, Table~\ref{tab:fusion}).} Admitting four concurrent slots \emph{without} fusion gives almost no gain at 80\,req/s (TimesFM 11.57 to 11.62, Toto 14.51 to 14.89, Moirai 27.09 to 28.86\,req/s; queues 2.5--7.8\,s p99). Enabling 4-slot fusion lifts 80\,req/s throughput by \textbf{3.59$\times$} (TimesFM, 41.76\,req/s), \textbf{3.35$\times$} (Toto, 49.89\,req/s), and \textbf{2.64$\times$} (Moirai, 76.07\,req/s). Moirai clears the 500\,ms SLO at 80\,req/s (\textbf{150\,ms} p99 vs.\ 2,552\,ms unfused); TimesFM and Toto clear 40\,req/s (397 and 239\,ms p99) before saturating four slots at 80\,req/s. All 28,800 forecasts passed Eq.~\eqref{eq:parity} (max abs error $\leq 2.7\times 10^{-5}$) for only +8 to +168\,MiB NVML residency. Widening admission to 16 slots on the same A100 lifted TimesFM 80\,req/s throughput from 43.05 to \textbf{75.75\,req/s} (worst p99 \textbf{1,205 to 247\,ms} at flat 5.19\,GiB max-shape NVML), and cut worst p99 from 268 to 175\,ms on Toto (40\,req/s) and 226 to 130\,ms on Moirai (80\,req/s) across 7,200 verified forecasts.
+Zero-wait four-slot fusion transforms burst throughput with 0\,ms single-request penalty. At 80 offered req/s, throughput jumps \textbf{3.59$\times$} on TimesFM (41.76\,req/s), \textbf{3.35$\times$} on Toto (49.89\,req/s), and \textbf{2.64$\times$} on Moirai (76.07\,req/s)---delivering \textbf{7.1$\times$}, \textbf{6.2$\times$}, and \textbf{3.1$\times$} end-to-end speedups over FastAPI. Moirai clears the 500\,ms SLO at 80\,req/s (\textbf{150\,ms} p99 vs.\ 2,552\,ms unfused), while TimesFM and Toto clear 40\,req/s (397 and 239\,ms p99). All 28,800 forecasts passed Eq.~\eqref{eq:parity} (max abs $\leq 2.7\times 10^{-5}$) for +8 to +168\,MiB NVML. Widening admission to 16 slots pushes TimesFM 80\,req/s throughput to \textbf{75.75\,req/s} (p99 \textbf{1,205 to 247\,ms}, clearing the SLO at flat 5.19\,GiB NVML), and cuts Toto (40\,req/s) and Moirai (80\,req/s) p99 from 268 to 175\,ms and 226 to 130\,ms (7,200 verified calls).
 
-\textbf{Mixed-size arrivals (Table~\ref{tab:fusion}).} Mixing 1-, 2-, and 4-series histories at 30\,req/s fragments shape groups, narrowing fusion gains to 12.9\% (TimesFM), 16.7\% (Toto), and 4.9\% (Moirai). Still, Moirai's lift drops worst p99 from 579 to \textbf{378\,ms} (under SLO), and all three adapters meet 500\,ms at 10\,req/s (119--314\,ms) where native HTTP saturates on TimesFM (3,245\,ms) and Toto (2,850\,ms).
+\textbf{Mixed-size arrivals (Table~\ref{tab:fusion}).} Mixing 1-, 2-, and 4-series histories at 30\,req/s fragments shape groups, narrowing fusion gains to 12.9\% (TimesFM), 16.7\% (Toto), and 4.9\% (Moirai). Still, Moirai clears the SLO (\textbf{378\,ms} vs.\ 579\,ms unfused), and all three meet 500\,ms at 10\,req/s where native HTTP saturates TimesFM (3.25\,s) and Toto (2.85\,s).
+
+\textbf{Chunked forecast-block scheduling (Fig.~\ref{fig:moirai_pair}, right).} Yielding at decode-block boundaries on $H{=}1024$ (128 steps TimesFM, 768 Toto, 64 Moirai) wins only when per-block launch cost is amortized. On TimesFM, fusing KV appends, grouping prefills, and deferring quantile assembly lifted block stepping from 7.36 to \textbf{10.56\,req/s}, edging past whole-forecast serving (10.40\,req/s; 1.75$\times$ on bursty arrivals, 1,800/1,800 parity pass). On Toto, eager blocks trailed whole fusion (7.19 vs.\ 26.44\,req/s), whereas two-phase CUDA Graph blocks ($B2/C512/H1024$) lifted throughput \textbf{+43.5\%} saturated (37.95\,req/s; p95 3.51 to 2.44\,s) and \textbf{+44.7\%} mixed (12.22 to 17.69\,req/s; +102--106\,MiB NVML, bit-exact across 1,200 calls). On Moirai, cross-request block fusion drifted $H1024$ quantiles by up to 0.028, so isolated 64-step blocks saved \textbf{214\,MiB} NVML (179.8 to 85.4\,MiB Torch peak) while dropping saturated throughput (11.33 to 3.81\,req/s).
 
 \begin{table}[t]
   \centering
@@ -178,7 +170,7 @@ Guided by Table~\ref{tab:nsight}, we built four optimizations:
   \begin{minipage}[t]{0.49\textwidth}
     \centering
     \includegraphics[width=\linewidth]{figures/02-timesfm-cuda-graphs.pdf}
-    \caption{TimesFM CUDA Graph replay over vLLM HTTP ($B2/C512/H1024$, A100 FP32, 300 calls/arm). Replay cuts latency 4.69$\times$ (dense) and 5.44$\times$ (paged) for +140--152\,MiB NVML residency.}
+    \caption{TimesFM CUDA Graph replay over vLLM HTTP ($B2/C512/H1024$, A100 FP32, 300 calls/arm). Replay cuts latency 4.69$\times$ (dense) and 5.44$\times$ (paged) for +140--152\,MiB NVML.}
     \label{fig:graphs}
   \end{minipage}\hfill
   \begin{minipage}[t]{0.49\textwidth}
@@ -189,14 +181,14 @@ Guided by Table~\ref{tab:nsight}, we built four optimizations:
   \end{minipage}
 \end{figure*}
 
-\subsection{RQ3: Single-Request Dispatch Reduction and Numerical Limits}
-\textbf{TimesFM and Toto CUDA Graph replay (Fig.~\ref{fig:graphs}).} At fixed $B2/C512/H1024$ over HTTP (one outstanding request, 300 timed calls/arm across three rounds; one foreign-load round discarded)~\cite{graphs}, TimesFM full-forecast graph capture slashes mean latency by \textbf{4.69$\times$} on dense KV (335.89 to 71.64\,ms) and \textbf{5.44$\times$} on paged KV (368.27 to 67.70\,ms). Notably, paged KV was 9.6\% slower eager due to Python paging orchestration yet ran 5.5\% \emph{faster} than dense KV once captured. Capture took 0.46--0.50\,s (+140--152\,MiB NVML), and all 60 parity probes (including shape fallback/return) passed Eq.~\eqref{eq:parity} (max abs $9.54\times 10^{-7}$).
+\subsection{Phase 3: Single-Request Graphs, Compilation, and Precision}
+When requests do not overlap, batching cannot help; we evaluated three single-request optimization levers.
 
-On Toto, moving a host-side scale check on-device enabled a direct $B1/C2048/H96$ graph probe cutting tensor-call p95 from 85.1 to 14.1\,ms eager (and 12.5 to 6.8\,ms when stacked with whole compile) for +8.1\,MiB~\cite{compile}. Integrating fixed-shape graph replay directly into Toto's vLLM HTTP worker ($B5/C512/H96$ Chiller~6 condenser flow, stride-aware scaling, 200 calls/arm across reversed orders) boosted throughput by \textbf{3.56$\times$} at one client (13.67 to 48.67\,req/s; p95 74.84 to 21.54\,ms) and \textbf{4.98$\times$} at four clients (15.05 to 74.88\,req/s; p95 278.25 to 53.84\,ms) for 0.54\,s capture and +66\,MiB NVML, matching native FP32 \textbf{bit-for-bit} across all 4,320 values.
+\textbf{Fixed-shape CUDA Graphs (Fig.~\ref{fig:graphs}).} Capturing the full forecast once at startup into static buffers replaces thousands of CPU launches with one replay (other shapes fall back to eager). On TimesFM ($B2/C512/H1024$, 300 calls/arm)~\cite{graphs}, replay cuts mean HTTP latency \textbf{4.69$\times$} dense (335.9 to 71.6\,ms) and \textbf{5.44$\times$} paged (368.3 to 67.7\,ms); paged KV flipped from 9.6\% slower eager to 5.5\% \emph{faster} captured. Capture took 0.46--0.50\,s (+140--152\,MiB NVML), and 60/60 parity probes passed (max abs $9.54\times 10^{-7}$). On Toto ($B5/C512/H96$ Chiller~6 HTTP), fixed-shape graphs lifted throughput \textbf{3.56$\times$} at 1 client (13.67 to 48.67\,req/s; p95 74.8 to 21.5\,ms) and \textbf{4.98$\times$} at 4 clients (15.05 to 74.88\,req/s; p95 278.3 to 53.8\,ms) for 0.54\,s capture and +66\,MiB NVML, matching native FP32 \textbf{bit-for-bit} across all 4,320 values. A row-padded 1--4-row TimesFM dense graph mode further boosted 160\,req/s bursts from 41.8 to \textbf{119.3\,req/s} (p99 1,784 to \textbf{226\,ms}).
 
-\textbf{Toto fast unit scaling and \texttt{torch.compile} scope (Fig.~\ref{fig:compile}).} Bypassing Toto's inference autograd wrappers lifted $B4/C128/H96$ throughput by \textbf{+67.6\%} (1 client: 8.21 to 13.76\,req/s) and \textbf{+71.1\%} (4 clients: 8.57 to 14.66\,req/s). Against that eager baseline, \texttt{torch.compile} exposed a sharp scope trap across 2,400 HTTP requests~\cite{compile}: compiling only the \emph{guarded core} ran \textbf{21--24\% slower} than eager (e.g., 13.28 to 10.38\,req/s at $B1/C2048$) due to repeated Python--compiler guard transitions. \emph{Whole-forecast} compilation gained \textbf{+36--43\%} warm (+40.5\% at $B1/C2048$ 1-client, 18.66\,req/s; +36\,MiB NVML), but paid \textbf{21--32\,s} compile time per shape ($\sim$1,500 calls to break even) and introduced \textbf{71 new parity misses} on Chiller~6 condenser flow (110/4,320 compiled vs.\ 69/4,320 legacy eager; max abs $3.91\times 10^{-3}$), where near-zero predictions after $\sim 10^4$ histories amplify tiny FP32 rounding shifts. (The 69 legacy eager misses came from skipping a 1.0-scale multiply on strided tensors and were eliminated by stride-aware scaling.)
+\textbf{\texttt{torch.compile} scope trap (Fig.~\ref{fig:compile}).} PyTorch Inductor~\cite{pytorch2} fuses tiny ops into fewer Triton kernels---even stacking with graphs (Toto direct probe p95 drops 85.1 $\to$ 14.1\,ms graph $\to$ 6.8\,ms compile+graph~\cite{compile}). Over HTTP, however, compilation hit a speed-vs.-parity catch-22. Across 2,400 Toto requests, compiling only the \emph{guarded neural core} (protecting RMSNorm/activations/outer loops) ran \textbf{21--24\% slower} than eager due to repeated Python--compiler guard checks. \emph{Whole-forecast} compilation won \textbf{+36--43\%} warm on Toto (+40.5\% at $B1/C2048$) and \textbf{1.8--2.95$\times$} warm on TimesFM, but cost \textbf{21--32\,s} (Toto) or \textbf{41--98\,s} (TimesFM) per new shape ($\sim$1,500 Toto calls to break even) and added \textbf{71 parity misses} on Chiller~6 condenser flow (near-zero outputs after $\sim 10^4$ histories amplify FP32 rounding shifts), so it stays opt-in.
 
-\textbf{Moirai horizon-dependent fused attention (Fig.~\ref{fig:moirai_pair}, left).} On long-context $B8/C7168$ HTTP requests, univariate fused SDPA at $H96$ (2 blocks) passed all 6,912 values (max abs $1.53\times 10^{-5}$), cutting p95 latency by \textbf{30.2\%} (175.7 to 122.6\,ms) and peak PyTorch allocation by \textbf{56.9\%} (1.48 to 0.64\,GiB). On the exact same inputs at $H1024$ (16 blocks), however, slight FP32 reduction differences compounded recursively to push \textbf{450 of 73,728 values} past Eq.~\eqref{eq:parity} strictly starting at block~10 (0 errors in blocks 1--9; 0.0 error upstream), so fused SDPA stays opt-in.
+\textbf{Lower precision (TF32 and BF16).} Because batch-1 inference is 73--84\% host-bound, faster Tensor Core matmuls gave minimal small-batch speedup (TF32: 1.01--1.08$\times$)~\cite{precision}. Packing TimesFM's sign passes under TF32 broke Eq.~\eqref{eq:parity}; splitting passes restored \textbf{25,290/25,290} bit-exact native TF32 parity ($-$12\% $B16$ memory, +36\% latency, $\leq 0.02\%$ MAE shift). Native BF16 on Toto/Moirai halves weight memory ($<$0.2\% MAE) once rotary tables are built on CPU (preventing 1-ULP CUDA sin/cos drift) and FlashAttention batches above 65,535 tiles are guarded; FP32 stays default with TF32/BF16 opt-in.
 
 \begin{figure*}[!t]
   \centering
@@ -208,60 +200,67 @@ On Toto, moving a host-side scale check on-device enabled a direct $B1/C2048/H96
     \centering
     \includegraphics[width=\linewidth]{figures/09-moirai-block-scheduling.pdf}
   \end{minipage}
-  \caption{Moirai attention and block-scheduling tradeoffs on the A100. \emph{Left:} Univariate fused SDPA ($B8/C7168$) cuts $H96$ p95 by 30\% and allocation by 57\% with 0 errors, but drifts past Eq.~\eqref{eq:parity} at block~10 on $H1024$ (450/73,728 misses). \emph{Right:} Isolated 64-step block scheduling cuts peak Torch allocation from 180 to 85\,MiB ($-$214\,MiB NVML) while reducing saturated $H1024$ throughput from 11.33 to 3.81\,req/s.}
+  \caption{Moirai attention and block-scheduling tradeoffs on the A100. \emph{Left:} Univariate fused SDPA ($B8/C7168$) cuts $H96$ p95 by 30\% and allocation by 57\% with 0 errors, yet drifts past Eq.~\eqref{eq:parity} at block~10 on $H1024$ (450/73,728 misses). \emph{Right:} Isolated 64-step block scheduling cuts peak Torch allocation from 180 to 85\,MiB ($-$214\,MiB NVML) while lowering saturated $H1024$ throughput from 11.33 to 3.81\,req/s.}
   \label{fig:moirai_pair}
 \end{figure*}
 
-\subsection{RQ4: Block Scheduling, Cross-Engine Context, and Calibration}
-\textbf{Block scheduling across all three models (Fig.~\ref{fig:moirai_pair}, right).} On TimesFM's saturated $B2/C512/H1024$ burst (four slots), fusing mixed-position KV appends (7.36 to 8.22\,req/s), bounded prefill grouping (to 10.06\,req/s), and packed prefill K/V with deferred quantile assembly reached \textbf{10.56\,req/s} across six rotations, edging past whole-forecast serving (10.40\,req/s; 1,800/1,800 parity pass). On Moirai, cross-request block fusion drifted $H1024$ quantiles by up to 0.028, so isolating per-request blocks saved \textbf{214\,MiB} NVML (179.8 to 85.4\,MiB Torch peak) at a sharp throughput drop (11.33 to 3.81\,req/s saturated $H1024$; 8.29 to 7.86\,req/s mixed). Extending the scheduler to Toto (768-point blocks) confirmed that graphs unlock block scheduling: eager blocks trailed whole fusion (7.19 vs.\ 26.44\,req/s), whereas two-phase CUDA Graph blocks ($B2/C512/H1024$) lifted throughput by \textbf{+43.5\%} saturated (26.44 to 37.95\,req/s; p95 3.51 to 2.44\,s) and \textbf{+44.7\%} on mixed bursts (12.22 to 17.69\,req/s; p95 6.61 to 4.11\,s) for +102--106\,MiB NVML, bit-identical across 1,200 timed calls.
+\subsection{Phase 4: Model-Specific Optimizations}
+Eliminating architecture-specific waste yielded zero-warmup wins that beat generic compilation:
+\begin{itemize}
+  \item \textbf{TimesFM 2.5 sign-pass batching:} Packing $x$ and $-x$ into one decode halves kernel launches (10,790 $\to$ 5,480), cutting single-request latency \textbf{1.80$\times$} on A100 (175.1 $\to$ 97.9\,ms; 2.0$\times$ on A6000 for +1.3\,GiB peak). An opt-in \texttt{split-linear} path eliminates all 69 Chiller~6 packed-flip misses (58.3 vs.\ 53.1\,ms packed), and fused SM80 prefill patch stats lifts eager W3@80 throughput to \textbf{71.5\,req/s} (202\,ms p99).
+  \item \textbf{Toto 2 inference-only unit scaling:} Bypassing $\sim$720 training-only \texttt{autograd.Function} wrappers lifts throughput \textbf{+68--71\%} on A100 (1.9$\times$ A6000) with \textbf{0\,s warmup} and bit-identical outputs (using a stride guard), outperforming whole-forecast \texttt{torch.compile}.
+  \item \textbf{Moirai 2.0 univariate fused SDPA (Fig.~\ref{fig:moirai_pair}, left):} For single-sensor inputs, Moirai's variate bias is constant per head ($\mathrm{softmax}(x+c)=\mathrm{softmax}(x)$); omitting it unlocks fused 4D SDPA, cutting $B64/C7168/H96$ latency \textbf{1.7$\times$} (971 $\to$ 566\,ms) and peak memory \textbf{58\%} (11.5 $\to$ 4.8\,GiB, avoiding OOM at $B256/C7168$), and cutting $B8/C7168/H96$ p95 30.2\% with 0 errors. At $H1024$, however, compounding FP32 reductions drive \textbf{450/73,728 values} past Eq.~\eqref{eq:parity} starting strictly at \textbf{block~10}, keeping it opt-in.
+\end{itemize}
 
-\textbf{Cross-engine comparison.} Against FastAPI, Ray Serve~2.60, and NVIDIA Triton~2.59 (eager Python plus fixed-shape $B1/C2048/H96$ TorchScript for TimesFM and Toto; Moirai failed TorchScript export), all \textbf{186 cells and 55,800 requests} passed Eq.~\eqref{eq:parity}~\cite{engines}. On Moirai, vTSFM met the 500\,ms SLO up to \textbf{80\,req/s} (vs.\ 40 Triton, 20 FastAPI/Ray) and led $H1024$ bursts (11.17 vs.\ 8.55 Ray, 7.82 Triton, 3.33 FastAPI). On Toto, vTSFM was the only stack meeting 500\,ms at 20\,req/s (366.6\,ms p99), though fixed Triton TorchScript led unloaded $B1$ (14.89 vs.\ 8.09\,req/s eager). On TimesFM, vTSFM qualified at 10\,req/s, but two of three 40\,req/s repeats hit a slower regime (2.58--2.79\,s vs.\ 272\,ms p99) and warm NVML stayed at 5,209\,MiB (vs.\ 3,523\,MiB FastAPI) due to a 4,158\,MiB retained PyTorch allocator reserve.
+\subsection{Cross-Engine Context and Downstream Calibration}
+\textbf{Cross-engine A100 matrix.} Against FastAPI, Ray Serve~2.60, and NVIDIA Triton~2.59 (eager plus fixed $B1/C2048/H96$ TorchScript for TimesFM/Toto; Moirai failed TorchScript export), all \textbf{186 cells and 55,800 requests} passed Eq.~\eqref{eq:parity}~\cite{engines}. On Moirai, vTSFM met the 500\,ms SLO up to \textbf{80\,req/s} (2$\times$ Triton, 4$\times$ FastAPI/Ray) and led $H1024$ bursts (11.17 vs.\ 8.55 Ray, 7.82 Triton, 3.33 FastAPI). On Toto, vTSFM was the only stack clearing 500\,ms at 20\,req/s (366.6\,ms p99), while fixed Triton TorchScript led unloaded $B1$ (14.89 vs.\ 8.09\,req/s). On TimesFM, vTSFM cleared 10\,req/s cleanly, though two of three 40\,req/s repeats hit tail variance (2.58--2.79\,s vs.\ 272\,ms) and warm NVML stayed at 5,209\,MiB (vs.\ 3,523\,MiB FastAPI) due to a 4,158\,MiB retained PyTorch allocator reserve.
 
-\textbf{End-to-end anomaly calibration.} Applying opt-in batched conformal calibration to the AssetOpsBench Chiller~6 Toto~2 anomaly recipe cut end-to-end calibration time from 286.1 to 61.0\,s (\textbf{4.69$\times$}) on the A100 with bit-identical residuals, interval bounds, and the exact same 8 flagged anomalies.
+\textbf{Downstream anomaly calibration.} Opt-in batched conformal calibration on the AssetOpsBench Chiller~6 Toto~2 anomaly recipe cut end-to-end calibration wall time from 286.1 to 61.0\,s (\textbf{4.69$\times$}, +434\,MiB peak memory) with bit-identical residuals, bounds, and the exact same 8 anomalies.
 
 \begin{table*}[t]
   \centering
-  \caption{Summary of Evaluated TSFM Serving Optimizations, Measured A100 Impact, Tradeoffs, and Native Parity Status.}
+  \caption{Summary of Evaluated Optimizations, Measured A100 Gains, Costs/Trade-offs, Parity Status, and Shipping Decisions.}
   \label{tab:summary}
   \footnotesize
-  \setlength{\tabcolsep}{3.6pt}
-  \begin{tabularx}{\textwidth}{@{}lll>{\raggedright\arraybackslash}p{3.25cm}>{\raggedright\arraybackslash}X>{\raggedright\arraybackslash}p{2.3cm}@{}}
+  \setlength{\tabcolsep}{3.5pt}
+  \begin{tabularx}{\textwidth}{@{}ll>{\raggedright\arraybackslash}p{3.6cm}>{\raggedright\arraybackslash}X>{\raggedright\arraybackslash}p{2.3cm}l@{}}
     \toprule
-    \textbf{Optimization} & \textbf{Bottleneck} & \textbf{Models} & \textbf{Measured A100 Impact} & \textbf{Main Tradeoff / Limit} & \textbf{Native Parity ($10^{-4}$)} \\
+    \textbf{Optimization} & \textbf{Models} & \textbf{Measured Gain (A100)} & \textbf{Measured Cost / Trade-off} & \textbf{Parity ($10^{-4}$)} & \textbf{Shipped} \\
     \midrule
-    O1: Whole-forecast fusion & Host dispatch (load) & All 3 & 2.64--3.59$\times$ (4-slot), 75.8\,req/s (16-slot TFM) & Narrows to 5--17\% on mixed shapes & Pass (28,800/28,800) \\
-    O2: Fixed CUDA Graphs & Per-call launch cost & TFM / Toto & 4.69--5.44$\times$ (TFM), 3.56--4.98$\times$ (Toto) & Fixed shape; +66--152\,MiB NVML & Bit-exact / Pass \\
-    O3: Fast unit scaling & Autograd overhead & Toto & +68--71\% req/s ($B4/C128$) & Strided edge case on condenser flow & Bit-exact w/ stride guard \\
-    O3: \texttt{torch.compile} (core) & Inner-kernel dispatch & Toto & $-$21 to $-$24\% (regression) & Graph-boundary transition cost & Not recommended \\
-    O3: \texttt{torch.compile} (whole) & End-to-end dispatch & Toto & +36--43\% warm req/s & 21--32\,s compile; 71 new misses & Fails condenser flow \\
-    O4: Univariate SDPA & Quadratic attn mem & Moirai & $-$30\% p95, $-$57\% alloc ($H96$) & Drifts past block~10 at $H1024$ & Pass $H96$; fail $H1024$ \\
-    O4: Block scheduling & Long bursts / mem & All 3 & +1.6\% (TFM), +44\% (Toto graph), $-$214\,MiB (Moi) & $-$66\% req/s on Moirai $H1024$ & Pass / Bit-exact \\
-    Batched conformal calib. & Serial recipe loops & Toto & 4.69$\times$ faster (286.1 $\to$ 61.0\,s) & Groups compatible window shapes & Bit-identical (8 anom.) \\
+    Cross-request fusion (4/16 slots) & All 3 & 2.64--3.59$\times$ at 80/s (75.8/s 16-slot TFM) & +8--168\,MiB; narrows to 5--17\% mixed & Pass (28,800/28,800) & Default \\
+    TimesFM sign-pass batching & TimesFM & 1.80$\times$ A100 (2.0$\times$, $-$51\% lat.\ A6000) & +1.3\,GiB max-req peak; Chiller~6 \texttt{split-lin} & Pass (0 miss split-lin) & Default \\
+    Toto fast unit scaling & Toto & +68--71\% (1.9$\times$ A6000), 0\,s warmup & Strided edge case fixed via stride guard & Bit-exact (1--4 ser.) & Default \\
+    Fixed-shape CUDA Graphs & TFM / Toto & 4.69--5.44$\times$ (TFM), 3.56--4.98$\times$ (Toto) & 0.5\,s capture, +66--152\,MiB, 1 shape/worker & Bit-exact / 60/60 & Opt-in \\
+    Moirai univariate fused SDPA & Moirai & 1.7$\times$ ($-$58\% mem $B64$), $-$30\% ($B8$) & Drifts past block~10 at $H1024$ (450/73,728) & Pass $H96$; fail $H1024$ & Opt-in \\
+    Forecast-block scheduling & All 3 & +1.6\% (TFM), +44\% (Toto graph), $-$214\,MiB & $-$66\% req/s on isolated Moirai $H1024$ & Pass / Bit-exact & Opt-in \\
+    \texttt{torch.compile} (core / whole) & Toto / TFM & Core: $-$21--24\%; Whole: +41\% / 1.8--2.95$\times$ & 21--98\,s compile/shape; 71 Chiller~6 misses & Fails condenser flow & Opt-in \\
+    Reduced precision (TF32 / BF16) & All 3 & TF32: $-$12\% mem (TFM); BF16: $\frac{1}{2}$ weights & Split TF32 36\% slower; CPU RoPE / $>$65k guard & $<$0.03\% / $<$0.2\% MAE & Opt-in \\
+    Batched conformal calibration & Toto & 4.69$\times$ faster (286.1 $\to$ 61.0\,s) & +434\,MiB peak memory; compatible windows & Bit-identical (8 anom.) & Opt-in \\
     \bottomrule
   \end{tabularx}
 \end{table*}
 
 \section{Discussion}
-\subsection{Takeaways, Precision, and Limitations}
-Table~\ref{tab:summary} yields two general lessons. First, \textbf{attack host dispatch before kernel FLOPs}: because compact TSFMs leave an A100 idle 73--84\% of the time at batch~1, fusion (O1) and whole-forecast CUDA Graphs (O2) yield 2.6--5.4$\times$ gains where partial compilation actively regresses. Second, \textbf{performance and numerical correctness fail independently}: independent native checks exposed Toto's condenser-flow compile misses, Moirai's block-10 $H1024$ attention drift, and precision hazards. In our A100 precision study~\cite{precision}, packing TimesFM's normal and flipped passes under TF32 failed Eq.~\eqref{eq:parity}, whereas restoring split passes matched native TF32 across all 25,290 values ($-$12\% $B16$ memory, +36\% latency, $\leq 0.02\%$ five-signal MAE shift); native BF16 on Toto/Moirai requires CPU-built rotary tables and FlashAttention batch guards, so reduced precision stays opt-in.
+\subsection{What Worked, What Did Not, and Why}
+Table~\ref{tab:summary} summarizes our shipping verdicts. Three engineering lessons generalize across compact TSFMs: (1)~\textbf{Fix CPU dispatch before GPU FLOPs:} with an A100 idle 73--84\% of batch-1 time, zero-wait fusion (2.6--3.6$\times$), CUDA Graphs (3.6--5.4$\times$), and wrapper removal (1.7--1.9$\times$) dominate partial compilation and TF32/BF16; (2)~\textbf{Match each lever to traffic shape:} fusion handles bursts with 0\,ms quiet delay, CUDA Graphs serve recurring fixed shapes, and block scheduling wins only when per-block launches are amortized (TimesFM shared decode or Toto graph blocks, not isolated Moirai blocks); and (3)~\textbf{Always verify against an independent native oracle:} timing benchmarks missed four real numerical hazards---Chiller~6 compile misses, Moirai's block-10 $H1024$ drift, packed-flip TF32 drift, and Toto's strided unit-scaling edge case.
 
-\textbf{Limitations.} Primary runs used one A100-40GB in FP32 on replayed telemetry from two assets (on low-autocorrelation Chiller~6 supply temperature, a history-mean baseline matches all three TSFMs at MASE 0.806 vs.\ 0.803--0.809~\cite{signals}, so our checks validate serving \emph{preservation}). Evaluated HTTP CUDA Graphs cover one fixed shape per worker, and TimesFM's W3 tail-latency variance and 4.16\,GiB allocator reserve remain open.
+\subsection{Limitations, Reproducibility, and Future Work}
+\textbf{Limitations.} Primary tests used one A100-40GB in FP32 on replayed telemetry from two assets (on low-autocorrelation Chiller~6 supply temperature, a history-mean baseline matches all three TSFMs at MASE 0.806 vs.\ 0.803--0.809~\cite{signals}, so accuracy runs validate serving \emph{preservation}). Fixed-shape graphs cover one geometry per worker, and TimesFM's high-load tail variance and 4.16\,GiB allocator reserve remain open.
 
-\subsection{Reproducibility, Tracking, and Future Work}
-All code, dataset scripts, parity harnesses, and Nsight traces are open-sourced~\cite{vtsfm,profile}, with raw CSV/JSON artifacts and figure scripts in our report repo~\cite{matrix,compile}. Our final A100 round logged baseline and optimized arms across all 10 optimization groups to a public Weights \& Biases dashboard (linked on page~1) for direct comparison. Speedups should be interpreted within each matched study rather than chained across campaigns.
+\textbf{Reproducibility and tracking.} All code, parity harnesses, and Nsight traces are open-sourced~\cite{vtsfm,profile}, backed by committed CSV/JSON artifacts~\cite{matrix,compile} and a public Weights \& Biases dashboard (page~1) logging all 10 optimization groups with parity tags.
 
-\textbf{Future work.} Open follow-on A100 prototypes already demonstrate row-padded 1--4-row dense CUDA Graphs on TimesFM bursts (119.3\,req/s, 226\,ms p99 at 160 offered vs.\ 41.8\,req/s eager) and fused SM80 prefill patch statistics (71.5\,req/s at 80 offered). Generalizing multi-shape graph pools for mixed traffic, releasing post-warmup allocator reserves, and qualifying wider BF16/TF32 serving under a magnitude-aware parity floor remain next steps.
+\textbf{Future work.} Next steps are: (1)~\emph{multi-shape CUDA Graph pools} (extending our row-padded TimesFM graph prototype to heterogeneous traffic); (2)~\emph{TimesFM runtime polish} (tail variance and post-warmup allocator release); and (3)~\emph{safe reduced-precision serving} once host launch limits drop, paired with a near-zero-safe parity floor.
 
 \section{Conclusion}
-We built, profiled, and evaluated vTSFM, a vLLM~0.33 V1 serving plugin for TimesFM~2.5, Toto~2, and Moirai~2.0. Nsight profiling revealed that batch-1 TSFM serving is overwhelmingly host-bound (73--84\% GPU idle). Four-slot cross-request fusion lifted homogeneous throughput 2.64--3.59$\times$ (and 16-slot TimesFM reached 75.75\,req/s at 247\,ms p99), fixed-shape CUDA Graphs sped up TimesFM by 4.69--5.44$\times$ and Toto by 3.56--4.98$\times$, graph-backed blocks lifted Toto by 43.5--44.7\%, and batched conformal calibration sped up anomaly detection 4.69$\times$---all verified against independent native models. Our negative and boundary results equally demonstrate that practical TSFM serving requires matching optimizations to model execution structure and verifying outputs beyond timing windows.
+We built, profiled, and evaluated \textbf{vTSFM}, a vLLM~0.33 V1 plugin unifying TimesFM~2.5, Toto~2, and Moirai~2.0 behind one numerical API without forking core vLLM. Nsight profiling showed small-batch TSFM serving is overwhelmingly host-bound (73--84\% GPU idle). Addressing host dispatch directly via zero-wait fusion, CUDA Graphs, graph-backed block scheduling, and model-specific fast paths raised 80\,req/s throughput 3.1--7.1$\times$ over FastAPI (75.75\,req/s at 247\,ms p99 on 16-slot TimesFM), cut single-request latency up to 5.44$\times$, and accelerated conformal calibration 4.69$\times$ under strict native parity---while our negative results show why optimizations must match each model's execution structure and be verified independently.
 
-\section*{Acknowledgments \& Contributions}
-We thank Dr.\ Kaoutar El Maghraoui (Columbia HPML) and Dr.\ Dhaval C.\ Patel (IBM Research) for their guidance and AssetOpsBench mentorship. \textbf{Tony Chen} conceived vTSFM, provisioned and managed shared GPU compute and workspace, built the initial TimesFM/Toto/Moirai vLLM adapters, led TF32/BF16 precision and \texttt{torch.compile} execution, implemented TimesFM shared continuous decode and batched conformal calibration, and qualified 16-slot eager FP32 fusion on A100. \textbf{Jiahao Chen Zhou} led Nsight Systems profiling, whole-forecast fusion, TimesFM flip-invariant batching, Toto/Moirai inference fast paths, and the W\&B benchmark round. \textbf{Taylor Le Lievre} built vectorized HTTP intake, expanded AssetOpsBench accuracy evaluation, and developed conformal horizon capping. \textbf{Vincent Li} architected the vLLM V1 adapter runtime, CUDA Graph and forecast-block execution paths, and led the four-order serving matrix, cross-engine benchmarks, and figure analysis.
+\section*{Acknowledgments and Contributions}
+We thank Dr.\ Kaoutar El Maghraoui (Columbia HPML) and Dr.\ Dhaval C.\ Patel (IBM Research) for their guidance and AssetOpsBench mentorship. \textbf{Vincent Li} architected the vLLM V1 plugin runtime, transport/routing, admission control, cross-request and block scheduling, TimesFM/Toto CUDA Graphs, CI/Modal GPU testing, and cross-engine benchmarks. \textbf{Tony Chen} conceived vTSFM, provisioned and managed shared GPU compute and workspace, built the initial TimesFM/Toto/Moirai adapters, implemented TF32/BF16 precision and guarded \texttt{torch.compile}, built TimesFM shared continuous decode and batched conformal calibration, and qualified 16-slot eager FP32 fusion on A100. \textbf{Taylor Le Lievre} integrated Toto/Moirai into the shared contract, built vectorized/base64 HTTP intake, optimized conformal horizon capping, expanded five-signal parity/accuracy testing, and coordinated team meetings. \textbf{Jiahao Chen Zhou} built the Nsight profiling harness, implemented TimesFM flip-batching, Toto fast unit scaling, and Moirai fused SDPA, contributed to fusion and parity, and ran the final A100 W\&B benchmarking round and dashboard.
 
 \begin{thebibliography}{15}
 
 \bibitem{vtsfm}
-T.~Chen, J.~Chen Zhou, T.~Le Lievre, and V.~Li, ``vTSFM: Time-series foundation model serving extension for vLLM,'' 2026. [Online]. Available: \url{https://github.com/vinli0921/vTSFM}
+V.~Li, T.~Chen, T.~Le Lievre, and J.~Chen Zhou, ``vTSFM: Time-series foundation model serving extension for vLLM,'' 2026. [Online]. Available: \url{https://github.com/vinli0921/vTSFM}
 
 \bibitem{vllm}
 W.~Kwon, Z.~Li, S.~Zhuang, Y.~Sheng, L.~Zheng, C.~H.~Yu, J.~E.~Gonzalez, H.~Zhang, and I.~Stoica, ``Efficient memory management for large language model serving with PagedAttention,'' in \emph{Proc.\ ACM SOSP}, 2023, pp.\ 611--626.
@@ -307,12 +306,15 @@ vTSFM Team, ``A100 cross-engine serving benchmark (vTSFM, FastAPI, Ray Serve, an
 
 \end{thebibliography}
 
+\clearpage
 \appendix[AI Use Disclosure]
-% TODO(team): replace with the same block as the README's "AI Use Disclosure"
-% section. Each member states their own use; do not leave placeholders.
-\textbf{Tools used:} TODO.\\
-\textbf{How they were used:} TODO (e.g., debugging, clarification, polishing prose we drafted).\\
-\textbf{What was not AI-generated:} TODO.\\
-\textbf{Per-member statement:} TODO.
+Our team used AI coding assistants during this project, aligned with our repository's AI Use Disclosure (Section~9 of \texttt{README.md}):
+
+\begin{itemize}
+  \item \textbf{Claude Code and Codex:} Used for information sourcing, debugging, implementation assistance, benchmark/test scripting, documentation edits, and drafting initial README and report text. Structure, experimental design, and engineering decisions were human-generated; all AI-assisted code and text were reviewed, executed on A100 hardware, and verified by team members via automated CPU/Modal CUDA suites and independent native FP32 parity checks.
+  \item \textbf{Antigravity:} Used to assist in porting the course slide template and layout to the team's presentation deck and drafting report revisions; all slide formatting and report content were visually inspected and revised by humans.
+\end{itemize}
+
+\noindent By submitting, the team confirms that all experimental measurements, interpretations, and conclusions are our own and that all AI assistance is disclosed above.
 
 \end{document}
